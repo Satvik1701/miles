@@ -13,7 +13,12 @@ from torch import Tensor
 
 from miles.kernels.attention.qsa import qsa_block_sparse_attention, qsa_sparse_attention
 from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
-from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout, Qwen38NextQSAIndexer, packed_positions
+from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import (
+    PackedBlockLayout,
+    Qwen38NextQSAIndexer,
+    mrope_token_table,
+    packed_positions,
+)
 
 
 class Qwen38NextQSACoreAttention(MegatronModule):
@@ -123,8 +128,16 @@ class Qwen38NextAttention(SelfAttention):
         rotary_pos_emb = kwargs.get("rotary_pos_emb")
         if rotary_pos_emb is None:
             raise RuntimeError("the QSA indexer reuses the attention RoPE, but no rotary_pos_emb was passed")
+        # mRoPE (multimodal): the model rotates each token by its own T/H/W position, and so does the indexer.
+        mrope = self.config.mrope_section is not None
         with torch.no_grad():
-            selection = self.indexer(indexer_states[:, 0], positions, rotary_pos_emb, cu_seqlens=self._qsa_cu_seqlens)
+            selection = self.indexer(
+                indexer_states[:, 0],
+                positions,
+                mrope_token_table(rotary_pos_emb, self.config) if mrope else rotary_pos_emb,
+                cu_seqlens=self._qsa_cu_seqlens,
+                per_token_rope=mrope,
+            )
             seq_start = torch.arange(seq, device=positions.device) - positions
             r = self.compress_ratio
             tail_in_seq = (positions + 1) // r * r

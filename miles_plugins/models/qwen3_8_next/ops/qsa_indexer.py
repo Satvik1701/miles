@@ -43,9 +43,10 @@ def compress_keys_by_mean(token_k: Tensor, compress_ratio: int) -> Tensor:
 def apply_indexer_rope(x: Tensor, rotary_pos_emb: Tensor, positions: Tensor) -> Tensor:
     """Neox RoPE on the leading ``rotary_dim`` dims of ``x`` ``[T, heads, head_dim]``.
 
-    ``rotary_pos_emb`` is Megatron's non-interleaved ``[max_pos, 1, 1, rotary_dim]`` fp32
-    table, ``cat(freqs, freqs)``. Mirrors sglang's eager ``apply_rotary_emb``: cos/sin
-    rounded to ``x.dtype`` first, then per-op rounding.
+    ``rotary_pos_emb`` is Megatron's non-interleaved ``[rows, 1, 1, rotary_dim]`` fp32
+    table, ``cat(freqs, freqs)``, and ``positions`` picks each token's row: a position for
+    RoPE, a packed token index for mRoPE (``mrope_token_table``). Mirrors sglang's eager
+    ``apply_rotary_emb``: cos/sin rounded to ``x.dtype`` first, then per-op rounding.
     """
     freqs = rotary_pos_emb.flatten(1)
     half = freqs.shape[-1] // 2
@@ -56,6 +57,23 @@ def apply_indexer_rope(x: Tensor, rotary_pos_emb: Tensor, positions: Tensor) -> 
     x1 = x[..., :half]
     x2 = x[..., half : 2 * half]
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, x[..., 2 * half :]], dim=-1)
+
+
+def mrope_token_table(rotary_pos_emb: Tensor, config: TransformerConfig) -> Tensor:
+    """Megatron's mRoPE of a packed batch as the ``[T, 1, 1, rotary_dim]`` table, one row per token.
+
+    With the fused mRoPE kernel the model hands the attention raw per-axis frequencies
+    ``[3, 1, T, rotary_dim / 2]``; merge them the way the unfused path does.
+    """
+    if rotary_pos_emb.shape[-1] == sum(config.mrope_section):
+        from megatron.core.fusions.fused_mrope import mrope_freqs_to_rotary_emb
+
+        rotary_pos_emb = mrope_freqs_to_rotary_emb(
+            rotary_pos_emb, config.mrope_section, interleaved_mrope=config.mrope_interleaved
+        )
+    if rotary_pos_emb.shape[1] != 1:
+        raise NotImplementedError("the QSA indexer takes mRoPE for one packed (thd) row of tokens")
+    return rotary_pos_emb
 
 
 def block_causal_mask(query_positions: Tensor, num_blocks: int, compress_ratio: int) -> Tensor:
@@ -164,6 +182,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         positions: Tensor,
         rotary_pos_emb: Tensor,
         layout: PackedBlockLayout | None = None,
+        per_token_rope: bool = False,
     ):
         """``[T, hidden] -> (q [T, n_heads, head_dim], block_k [B, head_dim])``."""
         qk, _ = self.index_qk_proj(hidden_states)
@@ -187,6 +206,10 @@ class Qwen38NextQSAIndexer(MegatronModule):
             block_local = layout.block_local
         # sglang rotates a compressed key at the position of its block's first token
         block_positions = block_local * self.compress_ratio
+        if per_token_rope:
+            positions = torch.arange(q.shape[0], device=positions.device)
+            if layout is not None:
+                block_positions = layout.block_first_token
         q = apply_indexer_rope(q, rotary_pos_emb, positions)
         block_k = apply_indexer_rope(block_k.unsqueeze(1), rotary_pos_emb, block_positions).squeeze(1)
         return q, block_k
@@ -213,18 +236,22 @@ class Qwen38NextQSAIndexer(MegatronModule):
         positions: Tensor,
         rotary_pos_emb: Tensor,
         cu_seqlens: Tensor | None = None,
+        per_token_rope: bool = False,
     ) -> Tensor:
         """``[T, hidden] -> [T, token_topk]`` int32 token indices, ``-1`` where unused.
 
         ``positions`` restart at 0 per sequence; the returned indices are absolute in
         the packed buffer, so a packed batch must pass ``cu_seqlens``. ``rotary_pos_emb``
-        is the attention's RoPE table, see ``apply_indexer_rope``.
+        is the attention's RoPE table, see ``apply_indexer_rope``; with ``per_token_rope``
+        (mRoPE) it holds one row per packed token.
         """
         layout = None
         if cu_seqlens is not None and cu_seqlens.numel() > 2:
             layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
 
-        q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout)
+        q, block_k = self.project_qk(
+            hidden_states, positions, rotary_pos_emb, layout=layout, per_token_rope=per_token_rope
+        )
         logits = self.score_blocks(q, block_k, positions, layout=layout)
 
         k = min(self.block_topk, logits.shape[-1])

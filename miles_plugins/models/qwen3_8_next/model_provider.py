@@ -1,5 +1,6 @@
-"""Custom provider: miles' default model + forward hooks publishing the PLE
-n-gram side channel (input token ids never reach a transformer layer).
+"""Custom providers: miles' default model + forward hooks publishing the PLE
+n-gram side channel (input token ids never reach a transformer layer), and the
+multimodal one, which adds mRoPE and the frozen vision tower.
 """
 
 import logging
@@ -66,4 +67,47 @@ def get_qwen3_8_next_model_provider(
 
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
+    return model
+
+
+def get_qwen3_8_next_mm_model_provider(
+    pre_process: bool = True, post_process: bool = True, vp_stage=None, *, args: "TrainerConfig"
+):
+    """Multimodal provider (Qwen4): the text model with mRoPE plus the frozen vision tower.
+
+    Launch with ``--custom-model-provider-path`` set to this function, ``--position-embedding-type mrope`` and
+    ``--multimodal-token-space-processing``. Qwen4 ships the Qwen3.5 vision tower, so ``qwen3_5.mm_towers``
+    loads it from the HF checkpoint and writes its rows into the embedding; it is never trained, and the text
+    parameters keep their names, so checkpoints, conversion and weight sync are the text model's.
+    """
+    from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_setup, wire_mm_towers
+
+    backend = args.backend
+    if backend.position_embedding_type != "mrope":
+        raise ValueError("the Qwen3.8-Next multimodal model rotates media by mRoPE; set --position-embedding-type mrope")
+    if not args.multimodal_token_space_processing:
+        raise ValueError(
+            "the Qwen3.8-Next multimodal model takes its mRoPE positions from SGLang's token-space processor; "
+            "set --multimodal-token-space-processing"
+        )
+    if args.qkv_format != "thd" or args.allgather_cp:
+        raise ValueError(
+            "the Qwen3.8-Next multimodal model packs its mRoPE positions per sample; "
+            "use --qkv-format thd without --allgather-cp"
+        )
+    if args.megatron_to_hf_mode != "raw":
+        raise ValueError(
+            "the Qwen3.8-Next multimodal model takes its media row placement and mRoPE positions from the "
+            "trainer, which builds them under --megatron-to-hf-mode raw only"
+        )
+    if backend.mtp_num_layers:
+        raise ValueError("the Qwen3.8-Next multimodal model is built without MTP layers")
+    if backend.overlap_moe_expert_parallel_comm:
+        raise ValueError(
+            "the Qwen3.8-Next multimodal model merges media in forward, which the 1F1B schedule plan skips"
+        )
+
+    model = get_qwen3_8_next_model_provider(pre_process, post_process, vp_stage, args=args)
+    check_multimodal_setup(model.config, args.sglang)
+    wire_mm_towers(model, args.hf_checkpoint)
     return model

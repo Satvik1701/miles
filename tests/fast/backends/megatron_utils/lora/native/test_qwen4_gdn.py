@@ -138,3 +138,9 @@ def test_qwen4_serves_the_targets_qwen3_5_moe_serves():
 def test_converter_naming_takes_a_plain_linear_host_unsharded():
     weight = _gdn().in_proj_qkv.weight
     assert ConverterNaming(None, "qwen4_exp", 2, lambda name: True)._global_shape(weight) == list(weight.shape)
+
+
+def test_qwen4_indexed_attention_layers_take_the_qkvo_targets():
+    config = _qwen4_config("qwen4_moe")
+    config["text_config"]["layer_types"] = ["linear_attention", "indexed_attention"]
+    assert "model.language_model.layers.*.self_attn.q_proj" in get_hf_lora_targets(config).attention

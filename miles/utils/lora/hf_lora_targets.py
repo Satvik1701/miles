@@ -254,6 +254,17 @@ def _qwen3_5_moe_targets(config):
     return _hybrid_attention_targets(config, _GDN_35), mlp
 
 
+def _qwen4_moe_targets(config):
+    # the Qwen4Exp config class labels the sparse full-attention layers indexed_attention; the checkpoint says
+    # full_attention. Native LoRA has no adapter for the routed experts.
+    attention = []
+    if any(layer_type != "linear_attention" for layer_type in config["layer_types"]):
+        attention.extend(_QKVO_ATTENTION)
+    if "linear_attention" in config["layer_types"]:
+        attention.extend(_GDN_35)
+    return tuple(attention), _QWEN_SHARED_EXPERT
+
+
 def _inkling_targets(config):
     attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "r_proj", "o_proj")
     # Older Inkling configs encode leading dense layers instead of mlp_layer_types.
@@ -320,7 +331,7 @@ _HF_LORA_MODELS = {
     ),
     # Qwen4 keeps Qwen3.5 MoE's attention and shared expert; native LoRA has no adapter for its routed experts
     "qwen4_moe": _HfLoraModelSpec(
-        lambda config: (_hybrid_attention_targets(config, _GDN_35), _QWEN_SHARED_EXPERT),
+        _qwen4_moe_targets,
         layer_prefix="model.language_model.layers.*",
         unwrap_text_config=True,
         build_whole_fused_attention=_qwen3_5_whole_fused_attention,

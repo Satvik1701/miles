@@ -318,9 +318,9 @@ _HF_LORA_MODELS = {
         tinker_name_renames=_TINKER_RENAMES,
         component_rows_by_fused_module=_gdn_35_component_rows,
     ),
-    # Qwen4 keeps Qwen3.5 MoE's projections; the hyper-connections, PLE and QSA indexer are not targets
+    # Qwen4 keeps Qwen3.5 MoE's attention and shared expert; native LoRA has no adapter for its routed experts
     "qwen4_moe": _HfLoraModelSpec(
-        _qwen3_5_moe_targets,
+        lambda config: (_hybrid_attention_targets(config, _GDN_35), _QWEN_SHARED_EXPERT),
         layer_prefix="model.language_model.layers.*",
         unwrap_text_config=True,
         build_whole_fused_attention=_qwen3_5_whole_fused_attention,

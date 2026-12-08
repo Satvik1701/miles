@@ -137,12 +137,11 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         linear_attention=Qwen35GDNSpec(),
         experts=PackedGroupedExpertsSpec(),
     )
-    # Qwen4: Qwen3.5 MoE whose GDN runs replicated; its hyper-connections, PLE and QSA indexer take no adapters
+    # Qwen4: Qwen3.5 MoE whose GDN runs replicated. Its routed experts take no adapters: the raw converter names
+    # them per expert, which its packed HF checkpoint (experts.gate_up_proj) does not hold, and its hyper-connections,
+    # PLE and QSA indexer are not projections
     qwen4_moe = _arch_spec(
-        HybridGQAGDNAttentionSpec(),
-        has_linear_attention_layers=True,
-        linear_attention=ReplicatedQwen35GDNSpec(),
-        experts=PackedGroupedExpertsSpec(),
+        HybridGQAGDNAttentionSpec(), has_linear_attention_layers=True, linear_attention=ReplicatedQwen35GDNSpec()
     )
     inkling = _inkling_arch_spec()
     return {

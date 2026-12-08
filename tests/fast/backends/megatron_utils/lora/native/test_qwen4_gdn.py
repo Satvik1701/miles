@@ -111,12 +111,12 @@ def _qwen4_config(model_type):
     return {"model_type": model_type, "text_config": text}
 
 
-def test_qwen4_targets_are_qwen3_5_moe_targets():
+def test_qwen4_targets_are_qwen3_5_moe_targets_without_the_routed_experts():
     qwen4 = get_hf_lora_targets(_qwen4_config("qwen4_moe"))
     qwen3_5 = get_hf_lora_targets(_qwen4_config("qwen3_5_moe"))
-    assert (qwen4.attention, qwen4.mlp) == (qwen3_5.attention, qwen3_5.mlp)
-    assert "model.language_model.layers.*.linear_attn.in_proj_qkv" in qwen4.attention
-    assert not any("indexer" in t or "hyper_connection" in t or "ple" in t for t in qwen4.attention + qwen4.mlp)
+    assert qwen4.attention == qwen3_5.attention
+    assert set(qwen4.mlp) == {t for t in qwen3_5.mlp if ".experts." not in t} and qwen4.mlp
+    assert QWEN4.experts is None
 
 
 def test_qwen4_serves_the_targets_qwen3_5_moe_serves():

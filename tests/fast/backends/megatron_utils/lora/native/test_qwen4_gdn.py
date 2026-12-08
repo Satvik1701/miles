@@ -13,6 +13,7 @@ from tests.fast.backends.megatron_utils.lora.native.naming_stub import named
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named
 from miles.backends.megatron_utils.lora.native.modules.linear import iter_adapters
+from miles.backends.megatron_utils.lora.native.naming import ConverterNaming
 from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS, resolve_adapter_targets
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
@@ -132,3 +133,8 @@ def test_qwen4_serves_the_targets_qwen3_5_moe_serves():
         )
 
     assert served("qwen4_moe") == served("qwen3_5_moe")
+
+
+def test_converter_naming_takes_a_plain_linear_host_unsharded():
+    weight = _gdn().in_proj_qkv.weight
+    assert ConverterNaming(None, "qwen4_exp", 2, lambda name: True)._global_shape(weight) == list(weight.shape)

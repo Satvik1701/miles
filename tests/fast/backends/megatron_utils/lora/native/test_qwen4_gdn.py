@@ -102,6 +102,10 @@ def _qwen4_config(model_type):
         layer_types=["linear_attention", "full_attention"],
         num_experts=2,
         shared_expert_intermediate_size=16,
+        linear_num_key_heads=KEY_HEADS,
+        linear_key_head_dim=HEAD_DIM,
+        linear_num_value_heads=VALUE_HEADS,
+        linear_value_head_dim=HEAD_DIM,
     )
     return {"model_type": model_type, "text_config": text}
 

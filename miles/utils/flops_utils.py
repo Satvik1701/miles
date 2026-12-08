@@ -40,6 +40,8 @@ _ATTENTION_LAYER_KINDS = {
     "sliding_attention": "sliding",
     "linear_attention": "linear",
     "deepseek_sparse_attention": "full",
+    # the Qwen4Exp config class's name for a full-attention layer with a sparse indexer
+    "indexed_attention": "full",
 }
 _MOE_MLP_LAYER_TYPES = {"dense": False, "sparse": True, "moe": True, "hash_moe": True}
 

@@ -7,7 +7,13 @@ import dataclasses
 import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.modules.gdn import LoRAGDNInProj, attach_projection_delta
-from miles.backends.megatron_utils.lora.native.modules.linear import LoRAUnreducedRowLinear, build_adapter
+from miles.backends.megatron_utils.lora.native.modules.linear import (
+    LoRAReplicatedPlainLinear,
+    LoRASplitAdapter,
+    LoRAUnreducedRowLinear,
+    attach_adapter_forward,
+    build_adapter,
+)
 from miles.backends.megatron_utils.lora.native.spec import layout as L
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext, ProjectionSpec, ShardLayout
 from miles.backends.megatron_utils.lora.native.spec.layout import ModuleLayout, ProjectionBinding, attach_layout
@@ -77,3 +83,76 @@ class Qwen35GDNSpec:
 
     def served_targets(self, modules: list[str], hf_targets: list[str]) -> list[str]:
         return gdn_in_proj_served_targets(modules, hf_targets, self.hf_block)
+
+
+class LoRAReplicatedGDNInProj(LoRASplitAdapter):
+    """Independent component adapters over one plain ``nn.Linear`` input projection of a replicated GDN.
+
+    The replicated layer keeps HF's own row order (q, k, v for ``in_proj_qkv``), so the delta needs no regrouping.
+    """
+
+    host_returns_bias = False
+
+
+class ReplicatedQwen35GDNSpec(Qwen35GDNSpec):
+    """Qwen3.5 GDN run replicated on every TP rank (``miles_plugins.models.qwen3_8_next.gdn.ReplicatedGatedDeltaNet``,
+    Qwen4 / Qwen3.8-Next): plain ``nn.Linear`` ``in_proj_qkv`` / ``z`` / ``b`` / ``a`` and ``out_proj`` in HF layout.
+
+    The adapters and their export names are the head-sharded spec's (canonical q / k / v / z / b / a components and
+    ``out_proj``), so serving is unchanged. The layer sees the full sequence; only TP 1 is supported, since a
+    replicated layer under TP > 1 would need its adapter gradients kept identical across ranks.
+    """
+
+    name = "qwen3_5_gdn_replicated"
+    out_proj_layout = ModuleLayout(
+        name="qwen3_5_gdn_replicated_out_proj",
+        full_sequence=True,
+        singles=(
+            ProjectionBinding(
+                projection=ProjectionSpec("out_proj", "o", ShardLayout.REPLICATED),
+                module_attr="out_proj",
+                in_dim=L.host_in_local("out_proj"),
+                out_dim=L.hidden_size,
+                adapter_attr="lora_o_adapter",
+                adapter_class=LoRAReplicatedPlainLinear,
+            ),
+        ),
+    )
+
+    def attach(self, block: nn.Module, layer: nn.Module, context: AttachContext) -> int:
+        if not hasattr(block, "linear_attn"):  # config-access-exempt: only GDN mixer layers carry linear_attn
+            return 0
+        assert context.tp_size == 1, "native LoRA on the replicated GDN supports tensor parallel size 1 only"
+        gdn = block.linear_attn
+        context = dataclasses.replace(context, full_sequence=True)
+        hf_prefix = context.naming.block_prefix(layer, gdn.in_proj_qkv.weight, ["in_proj_qkv"])
+        rows_by_host = {
+            "in_proj_qkv": {"q": gdn.key_dim, "k": gdn.key_dim, "v": gdn.value_dim},
+            "in_proj_z": {"z": gdn.value_dim},
+            "in_proj_b": {"b": gdn.num_v_heads},
+            "in_proj_a": {"a": gdn.num_v_heads},
+        }
+        count = 0
+        for host, rows in rows_by_host.items():
+            if not context.lora.selects(f"{hf_prefix}{host}"):
+                continue
+            active = tuple(
+                ProjectionSpec(component, param_prefix, ShardLayout.COLUMN)
+                for module, component, param_prefix in GDN_IN_PROJ_COMPONENTS
+                if module == host
+            )
+            linear = getattr(gdn, host)  # config-access-exempt: the GDN names its input projection hosts
+            adapter = build_adapter(
+                lambda slot_context, linear=linear, active=active, rows=rows: LoRAReplicatedGDNInProj(
+                    hf_prefix=hf_prefix,
+                    reference=linear.weight,
+                    context=slot_context,
+                    projections=active,
+                    rows_by_param_prefix=rows,
+                ),
+                context,
+            )
+            setattr(gdn, f"lora_{host}_adapter", adapter)
+            attach_adapter_forward(linear, adapter)
+            count += 1
+        return count + attach_layout(gdn, self.out_proj_layout, layer, context)

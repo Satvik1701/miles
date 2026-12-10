@@ -930,14 +930,18 @@ def validate_log_probs_backend_args(args) -> None:
             f"--log-probs-backend {backend} does not support --true-on-policy-mode, which needs bitwise "
             "parity with the rollout engine's own log-softmax; use --log-probs-backend torch."
         )
-    if args.use_sampling_support_replay:
+    # score centering without a KL loss scores only the replayed support, which fused_lm_head projects by column
+    support_columns = (
+        backend == "fused_lm_head" and args.loss_type == "score_centering" and not args.use_kl_loss
+    )
+    if args.use_sampling_support_replay and not support_columns:
         raise ValueError(
             f"--log-probs-backend {backend} does not support sampling-support replay "
             f"(--rollout-top-p {args.rollout_top_p}, --rollout-top-k {args.rollout_top_k}); "
             "use --log-probs-backend torch."
         )
     # unset, the actor falls back to the tokenizer's vocab_size, which can leave out added special tokens
-    if args.train_backend == "megatron" and args.vocab_size is None:
+    if args.train_backend == "megatron" and args.vocab_size is None and not support_columns:
         raise ValueError(
             f"--log-probs-backend {backend} needs --vocab-size (the HF config's vocab_size) on the megatron "
             "backend, to exclude Megatron's vocabulary padding from the softmax."
@@ -952,9 +956,11 @@ def _validate_fused_lm_head_args(args) -> None:
         raise ValueError(
             "--log-probs-backend fused_lm_head needs --train-backend megatron (GPTModel's output_processor)"
         )
-    if args.loss_type not in ("policy_loss", "sft_loss"):
+    support_columns = args.loss_type == "score_centering" and args.use_sampling_support_replay and not args.use_kl_loss
+    if args.loss_type not in ("policy_loss", "sft_loss") and not support_columns:
         raise ValueError(
-            f"--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, got {args.loss_type}"
+            "--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, and score_centering "
+            f"with sampling-support replay and no KL loss, got {args.loss_type}"
         )
     # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
     if args.multi_lora_n_adapters > 0:

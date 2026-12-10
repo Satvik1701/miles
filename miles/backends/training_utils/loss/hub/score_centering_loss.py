@@ -59,6 +59,38 @@ def score_candidates(
     return result
 
 
+def score_support_columns(
+    args: Namespace, lm_head, hidden: torch.Tensor, ids: torch.Tensor, *, chunk_size: int
+) -> dict[str, torch.Tensor]:
+    """``score_candidates`` from the output layer's input ``[N, H]`` (``--log-probs-backend fused_lm_head``).
+
+    Sampling-support replay without a KL loss normalizes over the replayed candidates alone, so only their
+    columns of the output layer are projected: ``[N, 1 + K]`` logits, never ``[N, V]`` (15 GiB in bf16 for a
+    32K-token trajectory at a 248K vocabulary, and as much again for its gradient).
+    """
+    assert args.use_sampling_support_replay and not args.use_kl_loss and get_parallel_state().tp.size == 1
+    weight = lm_head.output_weight if lm_head.output_weight is not None else lm_head.output_layer.weight
+    rows = chunk_size if chunk_size > 0 else max(hidden.size(0), 1)
+    columns = [
+        torch.einsum("nh,nkh->nk", h, weight[i.clamp_min(0)]) for h, i in zip(hidden.split(rows), ids.split(rows))
+    ]
+    logits = torch.cat(columns) if columns else hidden.new_zeros(ids.shape)
+    if lm_head.scale_logits is not None:
+        logits = lm_head.scale_logits(logits)
+    local_ids = torch.arange(ids.size(-1), device=ids.device).expand_as(ids).masked_fill(ids < 0, -1)
+    with_entropy = args.entropy_coef != 0 or args.observe_training_entropy
+    selected, entropy = selected_log_probs_and_entropy(
+        logits,
+        local_ids,
+        vocab_size=ids.size(-1),
+        temperature=args.rollout_temperature,
+        chunk_size=chunk_size,
+        with_entropy=with_entropy,
+        sampling_support=True,
+    )
+    return {"selected": selected, "entropy": entropy} if with_entropy else {"selected": selected}
+
+
 def _regularization(
     args: Namespace,
     entropy: torch.Tensor | None,
@@ -120,6 +152,8 @@ def score_centering_loss_function(
 
     def score(chunk: torch.Tensor, tokens: torch.Tensor, candidate_ids: torch.Tensor) -> dict[str, torch.Tensor]:
         ids = torch.cat((tokens.unsqueeze(-1), candidate_ids), dim=-1)
+        if (lm_head := batch.get("lm_head")) is not None:
+            return score_support_columns(args, lm_head, chunk, ids, chunk_size=layout.chunk_size)
         return score_candidates(args, chunk, ids, chunk_size=layout.chunk_size)
 
     return score_centering_objective(

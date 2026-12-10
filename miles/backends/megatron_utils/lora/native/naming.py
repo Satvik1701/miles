@@ -10,6 +10,13 @@ import torch
 import torch.nn as nn
 
 _EXPERT_INDEX_PATTERN = re.compile(r"\.experts\.\d+\.")
+_PACKED_EXPERT_LEAVES = {"gate_proj": "gate_up_proj", "up_proj": "gate_up_proj", "down_proj": "down_proj"}
+_EXPERT_WEIGHT_PATTERN = re.compile(r"\.experts\.\d+\.(gate_proj|up_proj|down_proj)\.weight$")
+
+
+def _packed_expert_name(name: str) -> str:
+    """A per-expert weight name as the tensor a packed checkpoint holds it in (``experts.gate_up_proj``, 3D)."""
+    return _EXPERT_WEIGHT_PATTERN.sub(lambda match: f".experts.{_PACKED_EXPERT_LEAVES[match.group(1)]}", name)
 
 
 class HFNaming(Protocol):
@@ -40,7 +47,12 @@ class ConverterNaming:
         meta_weight = torch.empty(self._global_shape(host_weight), dtype=host_weight.dtype, device="meta")
         hf_weight_names = convert_to_hf_names(self.args, self.model_name, global_name, meta_weight)
         # target selectors match HF names; a converter name outside that namespace is never selected
-        names_outside_hf_namespace = [name for name in hf_weight_names if not self.is_hf_name(name)]
+        # a converter may name routed experts one by one where the checkpoint packs them in a 3D tensor (Qwen4)
+        names_outside_hf_namespace = [
+            name
+            for name in hf_weight_names
+            if not self.is_hf_name(name) and not self.is_hf_name(_packed_expert_name(name))
+        ]
         assert not names_outside_hf_namespace, (
             f"the {self.model_name} converter names host {global_name} {names_outside_hf_namespace}, which the HF model of "
             f"{self.args.hf_checkpoint} does not have, so no --target-modules selector can reach its adapter"

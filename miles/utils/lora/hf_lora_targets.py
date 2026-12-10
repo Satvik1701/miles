@@ -256,13 +256,13 @@ def _qwen3_5_moe_targets(config):
 
 def _qwen4_moe_targets(config):
     # the Qwen4Exp config class labels the sparse full-attention layers indexed_attention; the checkpoint says
-    # full_attention. Native LoRA has no adapter for the routed experts.
+    # full_attention.
     attention = []
     if any(layer_type != "linear_attention" for layer_type in config["layer_types"]):
         attention.extend(_QKVO_ATTENTION)
     if "linear_attention" in config["layer_types"]:
         attention.extend(_GDN_35)
-    return tuple(attention), _QWEN_SHARED_EXPERT
+    return tuple(attention), _PACKED_EXPERTS + _QWEN_SHARED_EXPERT
 
 
 def _inkling_targets(config):
@@ -329,7 +329,7 @@ _HF_LORA_MODELS = {
         tinker_name_renames=_TINKER_RENAMES,
         component_rows_by_fused_module=_gdn_35_component_rows,
     ),
-    # Qwen4 keeps Qwen3.5 MoE's attention and shared expert; native LoRA has no adapter for its routed experts
+    # Qwen4 keeps Qwen3.5 MoE's attention, routed experts and shared expert
     "qwen4_moe": _HfLoraModelSpec(
         _qwen4_moe_targets,
         layer_prefix="model.language_model.layers.*",

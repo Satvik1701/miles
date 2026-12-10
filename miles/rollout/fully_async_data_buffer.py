@@ -188,6 +188,8 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_aborted_groups = 0
         self._metric_stale_groups = 0
         self._metric_consumed_staleness: list[int] = []
+        # per metadata["task"] of the consumed groups: [oldest lag], [token-weighted lag]
+        self._metric_task_staleness: dict[str, tuple[list[int], list[float]]] = {}
         self._metric_selected_newest_lag: list[int] = []
         self._metric_selected_version_span: list[int] = []
         self._metric_selected_token_lag_sum = 0.0
@@ -272,6 +274,12 @@ class DefaultDataBuffer(DataBuffer):
                 version_stats = group_weight_version_stats(entry.group)
                 if (staleness := version_stats.oldest_lag(current_version)) is not None:
                     self._metric_consumed_staleness.append(staleness)
+                    task = next(iter_samples(entry.group)).metadata.get("task")
+                    if task is not None:
+                        oldest, weighted = self._metric_task_staleness.setdefault(str(task), ([], []))
+                        oldest.append(staleness)
+                        if (lag := version_stats.token_weighted_lag(current_version)) is not None:
+                            weighted.append(lag)
                 self._record_selected_version_stats(version_stats, current_version)
             return entries
 
@@ -349,6 +357,11 @@ class DefaultDataBuffer(DataBuffer):
         if consumed := self._metric_consumed_staleness:
             metrics[f"{prefix}avg_staleness"] = sum(consumed) / len(consumed)
             metrics[f"{prefix}max_staleness"] = max(consumed)
+        for task, (oldest, weighted) in self._metric_task_staleness.items():
+            metrics[f"{prefix}staleness/{task}"] = sum(oldest) / len(oldest)
+            metrics[f"{prefix}max_staleness/{task}"] = max(oldest)
+            if weighted:
+                metrics[f"{prefix}token_weighted_staleness/{task}"] = sum(weighted) / len(weighted)
         if newest_lag := self._metric_selected_newest_lag:
             metrics[f"{prefix}avg_post_generation_staleness"] = sum(newest_lag) / len(newest_lag)
             metrics[f"{prefix}max_post_generation_staleness"] = max(newest_lag)
@@ -372,6 +385,7 @@ class DefaultDataBuffer(DataBuffer):
 
         self._metric_gatherer = MetricGatherer()
         self._metric_consumed_staleness = []
+        self._metric_task_staleness = {}
         self._metric_selected_newest_lag = []
         self._metric_selected_version_span = []
         self._metric_selected_token_lag_sum = 0.0

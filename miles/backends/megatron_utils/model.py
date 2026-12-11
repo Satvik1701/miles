@@ -588,22 +588,27 @@ def run_forward_backward_pass(
                 if torch.cuda.memory_allocated() > 78 * 2**30 and not os.path.exists(held):
                     torch.cuda.memory._dump_snapshot(held)
                     for obj in gc.get_objects():
-                        if torch.is_tensor(obj) and obj.is_cuda and obj.numel() >= 2**26:
-                            owners = [
-                                (
-                                    type(r).__name__,
-                                    [str(k) for k, v in r.items() if v is obj][:3] if isinstance(r, dict) else None,
-                                    [type(o).__name__ for o in gc.get_referrers(r)][:4] if isinstance(r, dict) else None,
+                        if type(obj).__name__ != "FineGrainedActivationOffloadingInterface":
+                            continue
+                        owners = []
+                        for r in gc.get_referrers(obj):
+                            if hasattr(r, "f_code"):
+                                owners.append(("frame", r.f_code.co_name, r.f_code.co_filename[-40:], r.f_lineno))
+                            elif isinstance(r, dict):
+                                owners.append(
+                                    (
+                                        "dict",
+                                        [str(k) for k, v in r.items() if v is obj][:3],
+                                        [type(o).__name__ for o in gc.get_referrers(r)][:4],
+                                    )
                                 )
-                                for r in gc.get_referrers(obj)
-                            ]
-                            logger.info(
-                                "mem held: %s %s grad_fn=%s owners=%s",
-                                tuple(obj.shape),
-                                obj.dtype,
-                                type(obj.grad_fn).__name__,
-                                owners,
-                            )
+                            elif type(r).__name__ == "cell":
+                                owners.append(
+                                    ("cell", [getattr(o, "__qualname__", type(o).__name__) for o in gc.get_referrers(r)][:3])
+                                )
+                            else:
+                                owners.append((type(r).__name__,))
+                        logger.info("mem held: %s %s owners=%s", obj.name, tuple(obj.tensor.shape), owners)
                     before = torch.cuda.memory_allocated()
                     gc.collect()
                     logger.info("mem: gc.collect freed %.1f GiB", (before - torch.cuda.memory_allocated()) / 2**30)

@@ -4,8 +4,9 @@ import dataclasses
 import gc
 import logging
 import math
+import os
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -456,6 +457,16 @@ def _zero_grads(model: Sequence[DDP], optimizer: MegatronOptimizer | None, disab
         optimizer.zero_grad()
 
 
+@contextmanager
+def _oom_snapshot(directory):
+    try:
+        yield
+    except torch.OutOfMemoryError:
+        if directory:
+            torch.cuda.memory._dump_snapshot(f"{directory}/oom_{os.getpid()}.pickle")
+        raise
+
+
 def run_forward_backward_pass(
     args,
     dumper_phase_util,
@@ -467,6 +478,8 @@ def run_forward_backward_pass(
     adapter_slots: BridgeAdapterSlots | None = None,
 ):
     """One pipeline forward/backward pass over the microbatches; no optimizer interaction."""
+
+    mem_snapshot = None if forward_only else os.environ.get("MILES_MEM_SNAPSHOT")
 
     sampling_mask_keys = (
         ("rollout_sampling_mask_ids", "rollout_sampling_mask_offsets")
@@ -564,6 +577,14 @@ def run_forward_backward_pass(
             if (x := batch["multimodal_train_inputs"]) is not None:
                 forward_kwargs.update(x)
             forward_kwargs.update(lm_head_kwargs)
+            if mem_snapshot:
+                logger.info(
+                    "mem: next micro-batch %d tokens; allocated %.1f GiB, peak since the last one %.1f GiB",
+                    batch["tokens"].numel(),
+                    torch.cuda.memory_allocated() / 2**30,
+                    torch.cuda.max_memory_allocated() / 2**30,
+                )
+                torch.cuda.reset_peak_memory_stats()
 
             output_tensor = model(
                 **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
@@ -585,7 +606,9 @@ def run_forward_backward_pass(
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
-    with torch.no_grad() if forward_only else nullcontext(), nvfp4_fake_qat_amax_cache():
+    if mem_snapshot:
+        torch.cuda.memory._record_memory_history(max_entries=300000)
+    with torch.no_grad() if forward_only else nullcontext(), nvfp4_fake_qat_amax_cache(), _oom_snapshot(mem_snapshot):
         return forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,

@@ -15,7 +15,8 @@ expanded tokens:
 
 The rebuild runs on a background thread from the moment the rollout data arrives. Until a sample's rebuild
 finishes, its entries are ``Future`` objects; ``get_batch`` resolves the entries of the micro-batch it assembles
-and waits only for those.
+and waits only for those. The rebuilt processor tensors stay on the host; ``get_batch`` moves a micro-batch's to
+the device.
 """
 
 import asyncio
@@ -299,7 +300,8 @@ def _sample_train_inputs(
     modalities, spans = train_inputs.pop("mm_modalities"), train_inputs.pop("mm_spans")
     mrope_positions = train_inputs.pop("mrope_positions", None)
     train_inputs.pop("mrope_position_delta", None)
-    train_inputs = {key: value.to(device) for key, value in train_inputs.items()}
+    # On the host until get_batch takes the sample: a whole rollout's pixel values do not fit beside a long sequence.
+    train_inputs = {key: value.cpu() for key, value in train_inputs.items()}
     if not with_sglang_placement:
         return train_inputs, None
     # The token index of every tower output row, from where SGLang placed each media (half-open spans).
@@ -315,7 +317,7 @@ def _sample_train_inputs(
             for start, end in media_spans
         ]
         if rows:
-            train_inputs[key] = torch.cat(rows).to(device)
+            train_inputs[key] = torch.cat(rows)
     return train_inputs, mrope_positions
 
 

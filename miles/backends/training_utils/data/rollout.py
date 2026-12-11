@@ -273,7 +273,11 @@ def get_batch(
 
     # Token-space train inputs rebuild in the background; wait for this micro-batch's samples.
     if (multimodal_train_inputs := batch.get("multimodal_train_inputs")) is not None:
-        batch["multimodal_train_inputs"] = resolved_multimodal_train_inputs(multimodal_train_inputs)
+        device = current_platform.current_device()
+        batch["multimodal_train_inputs"] = [
+            None if sample is None else {key: tensor.to(device) for key, tensor in sample.items()}
+            for sample in resolved_multimodal_train_inputs(multimodal_train_inputs)
+        ]
 
     tokens = batch["tokens"]
     # use 0 as the pad token id should be fine?

@@ -584,6 +584,9 @@ def run_forward_backward_pass(
                     torch.cuda.memory_allocated() / 2**30,
                     torch.cuda.max_memory_allocated() / 2**30,
                 )
+                held = f"{mem_snapshot}/held_{os.getpid()}.pickle"
+                if torch.cuda.memory_allocated() > 78 * 2**30 and not os.path.exists(held):
+                    torch.cuda.memory._dump_snapshot(held)
                 torch.cuda.reset_peak_memory_stats()
 
             output_tensor = model(
@@ -607,7 +610,7 @@ def run_forward_backward_pass(
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
     if mem_snapshot:
-        torch.cuda.memory._record_memory_history(max_entries=300000)
+        torch.cuda.memory._record_memory_history(max_entries=300000, stacks="python")
     with torch.no_grad() if forward_only else nullcontext(), nvfp4_fake_qat_amax_cache(), _oom_snapshot(mem_snapshot):
         return forward_backward_func(
             forward_step_func=forward_step,

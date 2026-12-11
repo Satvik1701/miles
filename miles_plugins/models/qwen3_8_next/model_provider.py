@@ -56,6 +56,19 @@ def _install_ple_context_hooks(model: GPTModel) -> None:
     logger.info("PLE n-gram context hooks installed on the stage hosting the PLE layer")
 
 
+def _release_mlp_norm_manager(module, _args, _output):
+    module.mlp_norm_manager = None
+
+
+def _install_mlp_norm_manager_release(model: GPTModel) -> None:
+    """Megatron's mHC MLP path leaves each layer's ``mlp_norm_manager`` set after the forward. It holds the layer's
+    normed hidden state; under layer recompute that keeps the recomputed graph, with the layer's input and its
+    gradient, alive until the layer runs again (about 1.4 GiB per 1k tokens over the 40 layers)."""
+    for module in model.modules():
+        if hasattr(module, "mlp_norm_manager"):
+            module.register_forward_hook(_release_mlp_norm_manager)
+
+
 def get_qwen3_8_next_model_provider(
     pre_process: bool = True, post_process: bool = True, vp_stage=None, *, args: "TrainerConfig"
 ):
@@ -67,6 +80,7 @@ def get_qwen3_8_next_model_provider(
 
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
+    _install_mlp_norm_manager_release(model)
     return model
 
 

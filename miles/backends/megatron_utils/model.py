@@ -587,6 +587,26 @@ def run_forward_backward_pass(
                 held = f"{mem_snapshot}/held_{os.getpid()}.pickle"
                 if torch.cuda.memory_allocated() > 78 * 2**30 and not os.path.exists(held):
                     torch.cuda.memory._dump_snapshot(held)
+                    for obj in gc.get_objects():
+                        if torch.is_tensor(obj) and obj.is_cuda and obj.numel() >= 2**26:
+                            owners = [
+                                (
+                                    type(r).__name__,
+                                    [str(k) for k, v in r.items() if v is obj][:3] if isinstance(r, dict) else None,
+                                    [type(o).__name__ for o in gc.get_referrers(r)][:4] if isinstance(r, dict) else None,
+                                )
+                                for r in gc.get_referrers(obj)
+                            ]
+                            logger.info(
+                                "mem held: %s %s grad_fn=%s owners=%s",
+                                tuple(obj.shape),
+                                obj.dtype,
+                                type(obj.grad_fn).__name__,
+                                owners,
+                            )
+                    before = torch.cuda.memory_allocated()
+                    gc.collect()
+                    logger.info("mem: gc.collect freed %.1f GiB", (before - torch.cuda.memory_allocated()) / 2**30)
                 torch.cuda.reset_peak_memory_stats()
 
             output_tensor = model(

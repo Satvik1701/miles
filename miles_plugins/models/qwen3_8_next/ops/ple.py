@@ -328,6 +328,9 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             self._registered = True
         assert self.table.is_pinned(), "PLE table lost its pinning"
         rows = gather_ple_rows(self.table, ids, self.row_start, self.row_end)
+        if os.environ.get("MILES_PLE_SYNC") == "1":
+            # the gather reads host memory from the device; wait for it before anything else is queued
+            torch.cuda.synchronize()
         out = rows.flatten(start_dim=-2)
         if self.tp_group is not None and self.tp_group.size() > 1:
             torch.distributed.all_reduce(out, group=self.tp_group)

@@ -190,6 +190,9 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_consumed_staleness: list[int] = []
         # per metadata["task"] of the consumed groups: [oldest lag], [token-weighted lag]
         self._metric_task_staleness: dict[str, tuple[list[int], list[float]]] = {}
+        # consumed samples and their generated tokens by age in weight updates (4 = four or more)
+        self._metric_age_samples: dict[int, int] = {}
+        self._metric_age_tokens: dict[int, int] = {}
         self._metric_selected_newest_lag: list[int] = []
         self._metric_selected_version_span: list[int] = []
         self._metric_selected_token_lag_sum = 0.0
@@ -272,6 +275,7 @@ class DefaultDataBuffer(DataBuffer):
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
                 version_stats = group_weight_version_stats(entry.group)
+                self._record_ages(entry.group, current_version)
                 if (staleness := version_stats.oldest_lag(current_version)) is not None:
                     self._metric_consumed_staleness.append(staleness)
                     task = next(iter_samples(entry.group)).metadata.get("task")
@@ -282,6 +286,20 @@ class DefaultDataBuffer(DataBuffer):
                             weighted.append(lag)
                 self._record_selected_version_stats(version_stats, current_version)
             return entries
+
+    def _record_ages(self, group, current_version: int | None) -> None:
+        """Count the group's samples by the age of their oldest generated token, and their tokens by their own age."""
+        if current_version is None:
+            return
+        for sample in iter_samples(group):
+            spans = [span for span in sample.all_weight_version_spans if str(span.version).isdigit()]
+            if not spans:
+                continue
+            oldest = min(4, current_version - min(int(span.version) for span in spans))
+            self._metric_age_samples[oldest] = self._metric_age_samples.get(oldest, 0) + 1
+            for span in spans:
+                age = min(4, current_version - int(span.version))
+                self._metric_age_tokens[age] = self._metric_age_tokens.get(age, 0) + span.abs_end - span.abs_start
 
     def _drop_stale(self, current_version: int | None) -> None:
         limit = self._args.max_weight_staleness
@@ -362,6 +380,15 @@ class DefaultDataBuffer(DataBuffer):
             metrics[f"{prefix}max_staleness/{task}"] = max(oldest)
             if weighted:
                 metrics[f"{prefix}token_weighted_staleness/{task}"] = sum(weighted) / len(weighted)
+        for name, counts in (("age_samples", self._metric_age_samples), ("age_tokens", self._metric_age_tokens)):
+            if total := sum(counts.values()):
+                for age in range(5):
+                    metrics[f"{prefix}{name}/{age}{'_plus' if age == 4 else ''}"] = counts.get(age, 0) / total
+        if total := sum(self._metric_age_samples.values()):
+            shares = " ".join(
+                f"{age}{'+' if age == 4 else ''}:{self._metric_age_samples.get(age, 0) / total:.0%}" for age in range(5)
+            )
+            logger.info(f"Trained batch by age in weight updates ({total} samples): {shares}")
         if newest_lag := self._metric_selected_newest_lag:
             metrics[f"{prefix}avg_post_generation_staleness"] = sum(newest_lag) / len(newest_lag)
             metrics[f"{prefix}max_post_generation_staleness"] = max(newest_lag)
@@ -386,6 +413,8 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_gatherer = MetricGatherer()
         self._metric_consumed_staleness = []
         self._metric_task_staleness = {}
+        self._metric_age_samples = {}
+        self._metric_age_tokens = {}
         self._metric_selected_newest_lag = []
         self._metric_selected_version_span = []
         self._metric_selected_token_lag_sum = 0.0

@@ -28,6 +28,22 @@ def _worker_device() -> dict:
     return {"initializer": torch.accelerator.set_device_index, "initargs": (torch.accelerator.current_device_index(),)}
 
 
+class _InlineFill:
+    """A fill that runs on the thread that waits for it (MILES_REPLAY_FILL_INLINE=1): no second thread
+    allocates pinned memory or touches the accelerator while a micro batch trains."""
+
+    def __init__(self, run: Callable[[], None]):
+        self._run, self._done = run, False
+
+    def result(self) -> None:
+        if not self._done:
+            self._done = True
+            self._run()
+
+    def cancel(self) -> None:
+        self._done = True
+
+
 class Replay:
     def __init__(self, stream_idx: int | None = None):
         self.stream_idx = stream_idx
@@ -141,13 +157,16 @@ class BaseReplayManager:
         `finish` runs on the main thread after the last of them has been waited for.
         """
         self.clear_all()
+        self._stopped = False
+        self._fill_seconds = 0.0
+        self._finish = finish
+        if os.environ.get("MILES_REPLAY_FILL_INLINE") == "1":
+            self._fills = [_InlineFill(lambda i=i: self._run(fill, i)) for i in range(total)]
+            return
         if self._worker is None:
             self._worker = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix=f"replay-{self.name}", **_worker_device()
             )
-        self._stopped = False
-        self._fill_seconds = 0.0
-        self._finish = finish
         self._fills = [self._worker.submit(self._run, fill, i) for i in range(total)]
 
     def _run(self, fill: Callable[[int], None], index: int) -> None:
@@ -186,7 +205,7 @@ class BaseReplayManager:
         self._stopped = True
         for future in self._fills:
             future.cancel()
-        wait(self._fills)
+        wait([fill for fill in self._fills if isinstance(fill, Future)])
         self._fills, self._ready, self._finish = [], 0, None
         for replay in self.replays:
             replay.clear()

@@ -5,8 +5,11 @@ default: PLE with nothing published raises. The 102GB table is host-resident,
 TP-row-sharded, and deliberately NOT a checkpointed parameter.
 """
 
+import ctypes
+import fcntl
 import json
 import logging
+import os
 import struct
 import threading
 
@@ -20,6 +23,48 @@ from miles.kernels.embedding.ple_gate_conv import ple_gate_conv
 from miles.kernels.embedding.ple_gather import gather_ple_rows
 
 logger = logging.getLogger(__name__)
+
+# cudaDeviceAttr: a host pointer registered with cudaHostRegister is the pointer the device reads
+_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM = 91
+
+
+def _cudart() -> ctypes.CDLL:
+    lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+    names = sorted(f for f in os.listdir(lib_dir) if f.startswith("libcudart.so")) if os.path.isdir(lib_dir) else []
+    for name in [os.path.join(lib_dir, f) for f in names] + ["libcudart.so"]:
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    raise RuntimeError("PLE shared table: no CUDA runtime library to register host memory with")
+
+
+def shared_host_table(shape: tuple[int, int], path: str) -> torch.Tensor:
+    """A bf16 table backed by one file in shared memory: every process that opens ``path`` maps the same pages,
+    so a node holds the table once instead of once per rank. ``register_shared_host_table`` pins the mapping."""
+    nbytes = shape[0] * shape[1] * 2
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.fstat(fd).st_size != nbytes:
+            os.ftruncate(fd, nbytes)
+    finally:
+        os.close(fd)
+    storage = torch.from_file(path, shared=True, size=nbytes, dtype=torch.uint8)
+    return storage.view(torch.bfloat16).view(*shape)
+
+
+def register_shared_host_table(table: torch.Tensor) -> None:
+    """Page-lock the mapping and make it readable from the device through its host pointer, as the gather
+    kernel reads it. Needs this thread's CUDA context."""
+    cudart = _cudart()
+    value = ctypes.c_int()
+    rc = cudart.cudaDeviceGetAttribute(
+        ctypes.byref(value), ctypes.c_int(_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM), torch.cuda.current_device()
+    )
+    assert rc == 0 and value.value == 1, f"device cannot read registered host memory by its host pointer ({rc}, {value.value})"
+    nbytes = table.numel() * table.element_size()
+    rc = cudart.cudaHostRegister(ctypes.c_void_p(table.data_ptr()), ctypes.c_size_t(nbytes), ctypes.c_uint(0))
+    assert rc == 0, f"cudaHostRegister failed for the {nbytes / 2**30:.1f} GiB PLE table: {rc}"
 
 
 def shift_right_ignore_eos(tokens: Tensor, n: int, eos_token_id: int) -> Tensor:
@@ -184,12 +229,18 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
         self.row_start = self.shard_ids[0] * self.rows_per_shard
         self.row_end = (self.shard_ids[-1] + 1) * self.rows_per_shard
 
-        self.table = torch.empty(
-            (self.row_end - self.row_start, self.embedding_dim),
-            dtype=torch.bfloat16,
-            device="cpu",
-            pin_memory=True,
-        )
+        shape = (self.row_end - self.row_start, self.embedding_dim)
+        # MILES_PLE_SHARED_DIR (a tmpfs directory such as /dev/shm/<job>): the ranks of a node share one table
+        self._shared_path = None
+        if shared_dir := os.environ.get("MILES_PLE_SHARED_DIR"):
+            os.makedirs(shared_dir, exist_ok=True)
+            self._shared_path = os.path.join(
+                shared_dir, f"ple_l{layer_number - 1}_{self.row_start}_{self.row_end}x{self.embedding_dim}.bf16"
+            )
+            self.table = shared_host_table(shape, self._shared_path)
+        else:
+            self.table = torch.empty(shape, dtype=torch.bfloat16, device="cpu", pin_memory=True)
+        self._registered = self._shared_path is None
         self._loaded = False
         self._hf_checkpoint = getattr(
             config, "qwen3_8_next_hf_checkpoint", None
@@ -220,7 +271,18 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             )  # config-access-exempt: attribute selected at runtime from buf_name
 
     def load_from_hf(self, hf_checkpoint: str) -> None:
-        """Fill the table from the HF safetensors."""
+        """Fill the table from the HF safetensors; a shared table is filled by the first rank to get its lock."""
+        if self._shared_path is None:
+            self._fill_from_hf(hf_checkpoint)
+        else:
+            with open(self._shared_path + ".lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not os.path.exists(self._shared_path + ".done"):
+                    self._fill_from_hf(hf_checkpoint)
+                    open(self._shared_path + ".done", "w").close()
+        self._loaded = True
+
+    def _fill_from_hf(self, hf_checkpoint: str) -> None:
         index = _weight_map(hf_checkpoint)
         prefix = f"model.language_model.layers.{self.hf_layer_index}.ple.ple_embedding"
         cache: dict = {}
@@ -235,8 +297,6 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
                 f.seek(start)
                 mv = memoryview(dst.view(torch.uint8).reshape(-1).numpy())  # type: ignore[arg-type]
                 f.readinto(mv)
-
-        self._loaded = True
 
     def compute_ngram_ids(self, contexts: Tensor) -> Tensor:
         """``[T, ngram_size]`` sliding windows -> ``[T, n_heads]`` row ids."""
@@ -263,6 +323,9 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             f"PLE table must stay on the host, found {self.table.device}. Something "
             "moved it -- most likely by registering it as a buffer again."
         )
+        if not self._registered:
+            register_shared_host_table(self.table)
+            self._registered = True
         assert self.table.is_pinned(), "PLE table lost its pinning"
         rows = gather_ple_rows(self.table, ids, self.row_start, self.row_end)
         out = rows.flatten(start_dim=-2)

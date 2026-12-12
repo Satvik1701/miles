@@ -584,34 +584,6 @@ def run_forward_backward_pass(
                     torch.cuda.memory_allocated() / 2**30,
                     torch.cuda.max_memory_allocated() / 2**30,
                 )
-                held = f"{mem_snapshot}/held_{os.getpid()}.pickle"
-                if torch.cuda.memory_allocated() > 78 * 2**30 and not os.path.exists(held):
-                    torch.cuda.memory._dump_snapshot(held)
-                    for obj in gc.get_objects():
-                        if type(obj).__name__ != "FineGrainedActivationOffloadingInterface":
-                            continue
-                        owners = []
-                        for r in gc.get_referrers(obj):
-                            if hasattr(r, "f_code"):
-                                owners.append(("frame", r.f_code.co_name, r.f_code.co_filename[-40:], r.f_lineno))
-                            elif isinstance(r, dict):
-                                owners.append(
-                                    (
-                                        "dict",
-                                        [str(k) for k, v in r.items() if v is obj][:3],
-                                        [type(o).__name__ for o in gc.get_referrers(r)][:4],
-                                    )
-                                )
-                            elif type(r).__name__ == "cell":
-                                owners.append(
-                                    ("cell", [getattr(o, "__qualname__", type(o).__name__) for o in gc.get_referrers(r)][:3])
-                                )
-                            else:
-                                owners.append((type(r).__name__,))
-                        logger.info("mem held: %s %s owners=%s", obj.name, tuple(obj.tensor.shape), owners)
-                    before = torch.cuda.memory_allocated()
-                    gc.collect()
-                    logger.info("mem: gc.collect freed %.1f GiB", (before - torch.cuda.memory_allocated()) / 2**30)
                 torch.cuda.reset_peak_memory_stats()
 
             output_tensor = model(
